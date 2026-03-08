@@ -25,6 +25,14 @@ body,
   background: #000000;
 }
 
+#fade {
+  position: fixed;
+  inset: 0;
+  background: #000000;
+  pointer-events: none;
+  opacity: 0;
+}
+
 .hud {
   position: fixed;
   top: 12px;

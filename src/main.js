@@ -45,10 +45,22 @@ const FOURIER_BASE_OFFSET = -0.52;
 const FOURIER_RISE_DURATION = 2.9;
 const FOURIER_STAGGER_SPAN = 2.6;
 const FOURIER_PARTICLE_RISE = 1.6;
+const GRID_BUILD_DURATION = 0.8;
+const GRID_BUILD_STAGGER = 0.55;
+const GRID_HOLD_SECONDS = 0.75;
+const JITTER_RAMP_SECONDS = 0.6;
+const JITTER_COHERE_SECONDS = 0.25;
+const JITTER_CLUSTER_COUNT = 19;
+const JITTER_SNAP_SECONDS = 0.2;
+const BURST_SPEED_MIN_PX = 1120;
+const BURST_SPEED_MAX_PX = 1960;
+const BURST_FADE_DELAY = 0.35;
+const BURST_FADE_DURATION = 0.85;
 // Stashed portrait mode (kept for later reuse; disabled in current flow).
 const ENABLE_PORTRAIT_STASH = false;
 
 const canvas = document.getElementById("scene");
+const fadeLayer = document.getElementById("fade");
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
 renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -126,6 +138,16 @@ const extraTrailBuffers = [];
 const ripples = [];
 const clock = new THREE.Clock();
 let planeHalf = 1;
+const fullscreenTargets = [];
+const specialFrom = new Float32Array(PARTICLE_COUNT * 3);
+const burstDir = [];
+const burstSpeedPx = [];
+let specialState = "none";
+let specialStartedAt = -10;
+let specialCamRadius = 6.4;
+let specialCamY = 0.4;
+let specialLookY = 0.0;
+let specialCamYaw = 0.0;
 
 let lastRippleAt = -Infinity;
 let stickyStrength = 0;
@@ -145,6 +167,89 @@ function cameraProfileForMode(mode) {
     return { radius: 7.2, y: 1.55, lookY: 0.62 };
   }
   return { radius: 6.4, y: 0.4, lookY: 0.0 };
+}
+
+function transitionSpan(fromMode, toMode) {
+  if (fromMode === "plane" && toMode === "fourier") {
+    return FOURIER_STAGGER_SPAN + FOURIER_PARTICLE_RISE;
+  }
+  return TRANSITION_DURATION + TRANSITION_STAGGER;
+}
+
+function isTransitionActive(now) {
+  if (transitionFrom === transitionTo) {
+    return false;
+  }
+  return (now - transitionStart) < transitionSpan(transitionFrom, transitionTo);
+}
+
+function computeWorldPerPixel() {
+  const dist = camera.position.distanceTo(center);
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const viewHeight = 2 * Math.tan(vFov * 0.5) * dist;
+  return viewHeight / Math.max(1, window.innerHeight);
+}
+
+function rebuildFullscreenTargets(camPos, lookTarget) {
+  fullscreenTargets.length = 0;
+  const dist = camPos.distanceTo(lookTarget);
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const edgePad = 0.965;
+  const viewHeight = 2 * Math.tan(vFov * 0.5) * dist * edgePad;
+  const viewWidth = viewHeight * camera.aspect * edgePad;
+  const n = Math.ceil(Math.sqrt(PARTICLE_COUNT));
+
+  const camDir = new THREE.Vector3().copy(lookTarget).sub(camPos).normalize();
+  const right = new THREE.Vector3().crossVectors(camDir, camera.up).normalize();
+  const up = new THREE.Vector3().crossVectors(right, camDir).normalize();
+
+  for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+    const ix = i % n;
+    const iy = Math.floor(i / n);
+    const x = ((ix / Math.max(1, n - 1)) - 0.5) * viewWidth;
+    const y = (0.5 - (iy / Math.max(1, n - 1))) * viewHeight;
+    const p = new THREE.Vector3()
+      .copy(lookTarget)
+      .addScaledVector(right, x)
+      .addScaledVector(up, y);
+    fullscreenTargets.push(p);
+  }
+}
+
+function beginSpecialSequence(now) {
+  specialState = "toGrid";
+  specialStartedAt = now;
+  specialCamYaw = Math.atan2(camera.position.x, camera.position.z);
+  specialCamRadius = Math.hypot(camera.position.x, camera.position.z);
+  specialCamY = camera.position.y;
+  // Keep current fourier view direction to avoid a camera snap on click.
+  specialLookY = cameraProfileForMode("fourier").lookY;
+  if (fadeLayer) {
+    fadeLayer.style.opacity = "0";
+  }
+  const camPos = new THREE.Vector3(
+    Math.sin(specialCamYaw) * specialCamRadius,
+    specialCamY,
+    Math.cos(specialCamYaw) * specialCamRadius
+  );
+  const lookTarget = new THREE.Vector3(0, specialLookY, 0);
+  rebuildFullscreenTargets(camPos, lookTarget);
+
+  for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+    const k = i * 3;
+    specialFrom[k + 0] = positions[k + 0];
+    specialFrom[k + 1] = positions[k + 1];
+    specialFrom[k + 2] = positions[k + 2];
+
+    const t = fullscreenTargets[i] ?? center;
+    scratch.copy(t).sub(center);
+    if (scratch.lengthSq() < 1e-8) {
+      scratch.set(Math.cos(i), Math.sin(i), 0);
+    }
+    scratch.normalize();
+    burstDir[i] = new THREE.Vector3(scratch.x, scratch.y, scratch.z);
+    burstSpeedPx[i] = BURST_SPEED_MIN_PX + Math.random() * (BURST_SPEED_MAX_PX - BURST_SPEED_MIN_PX);
+  }
 }
 
 function fibonacciSphere(i, count) {
@@ -586,7 +691,14 @@ function getHitPointForMode(clientX, clientY, mode, now, out) {
     return raycaster.ray.intersectBox(cubeForHit, out);
   }
   if (mode === "fourier") {
-    return null;
+    if (!raycaster.ray.intersectPlane(xzPlane, out)) {
+      return null;
+    }
+    localHitScratch.copy(out).applyAxisAngle(yAxis, -getPlaneYaw(now));
+    if (Math.abs(localHitScratch.x) > planeHalf || Math.abs(localHitScratch.z) > planeHalf) {
+      return null;
+    }
+    return out;
   }
   if (mode === "portrait") {
     return null;
@@ -607,7 +719,7 @@ function getHitPointForMode(clientX, clientY, mode, now, out) {
 function registerRippleFromPointer(clientX, clientY) {
   const now = clock.getElapsedTime();
   const activeMode = transitionTo;
-  if (activeMode === "portrait" || activeMode === "fourier") {
+  if (activeMode === "portrait") {
     return;
   }
 
@@ -638,6 +750,21 @@ window.addEventListener(
 );
 
 window.addEventListener("click", () => {
+  const now = clock.getElapsedTime();
+  if (isTransitionActive(now)) {
+    return;
+  }
+  if (specialState !== "none") {
+    return;
+  }
+
+  if (shapeMode === "fourier") {
+    beginSpecialSequence(now);
+    ripples.length = 0;
+    stickyStrength = 0;
+    return;
+  }
+
   transitionFrom = shapeMode;
   if (shapeMode === "sphere") {
     transitionTo = "cube";
@@ -649,7 +776,7 @@ window.addEventListener("click", () => {
     transitionTo = "sphere";
   }
   shapeMode = transitionTo;
-  transitionStart = clock.getElapsedTime();
+  transitionStart = now;
 
   ripples.length = 0;
   stickyStrength = 0;
@@ -683,6 +810,146 @@ function animate() {
   stickyStrength = Math.max(0, stickyStrength - STICKY_DECAY_PER_SEC * dt);
 
   const elapsed = now - transitionStart;
+
+  if (specialState !== "none") {
+    const wpp = computeWorldPerPixel();
+    const t = now - specialStartedAt;
+
+    if (specialState === "toGrid") {
+      for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+        const k = i * 3;
+        const d = ((planeSlotByParticle[i] ?? i) / Math.max(1, PARTICLE_COUNT - 1)) * GRID_BUILD_STAGGER;
+        const lt = smoothstep01((t - d) / GRID_BUILD_DURATION);
+        fromScratch.copy(getFourierPos(i, now));
+        const target = fullscreenTargets[i] ?? center;
+        positions[k + 0] = THREE.MathUtils.lerp(fromScratch.x, target.x, lt);
+        positions[k + 1] = THREE.MathUtils.lerp(fromScratch.y, target.y, lt);
+        positions[k + 2] = THREE.MathUtils.lerp(fromScratch.z, target.z, lt);
+        if (i >= BASE_PARTICLE_COUNT) {
+          pushExtraTrail(i - BASE_PARTICLE_COUNT, positions[k + 0], positions[k + 1], positions[k + 2]);
+        }
+      }
+      if (t > GRID_BUILD_DURATION + GRID_BUILD_STAGGER) {
+        specialState = "holdGrid";
+        specialStartedAt = now;
+      }
+    } else if (specialState === "holdGrid") {
+      for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+        const k = i * 3;
+        const target = fullscreenTargets[i] ?? center;
+        positions[k + 0] = target.x;
+        positions[k + 1] = target.y;
+        positions[k + 2] = target.z;
+        if (i >= BASE_PARTICLE_COUNT) {
+          pushExtraTrail(i - BASE_PARTICLE_COUNT, positions[k + 0], positions[k + 1], positions[k + 2]);
+        }
+      }
+      if (t > GRID_HOLD_SECONDS) {
+        specialState = "jitter";
+        specialStartedAt = now;
+      }
+    } else if (specialState === "jitter") {
+      for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+        const k = i * 3;
+        const base = fullscreenTargets[i] ?? center;
+        const p = orbitParams[i];
+        const jitterT = Math.min(1, t / JITTER_RAMP_SECONDS);
+
+        const excite = smoothstep01(jitterT);
+        const clusterId = (planeSlotByParticle[i] ?? i) % JITTER_CLUSTER_COUNT;
+        const clusterPhase = clusterId * 0.71 + p.wobblePhase * 0.45;
+
+        const baseAmpPx = THREE.MathUtils.lerp(1.3, 6.6, Math.pow(excite, 1.2));
+        const breathPx = Math.sin(now * 7.0 + clusterPhase) * THREE.MathUtils.lerp(0.8, 3.4, excite);
+        const swirlPx = Math.sin(now * 11.0 + clusterPhase * 1.37) * THREE.MathUtils.lerp(0.4, 1.6, excite);
+        const microPx = Math.sin(now * 24.0 + p.phase * 3.0) * THREE.MathUtils.lerp(0.0, 1.1, excite);
+        let ampPx = baseAmpPx + breathPx + swirlPx + microPx;
+
+        if (t > JITTER_RAMP_SECONDS) {
+          const ct = Math.min(1, (t - JITTER_RAMP_SECONDS) / JITTER_COHERE_SECONDS);
+          ampPx = THREE.MathUtils.lerp(Math.max(7.2, ampPx), 0.9, ct);
+        }
+
+        if (t > JITTER_RAMP_SECONDS + JITTER_COHERE_SECONDS - JITTER_SNAP_SECONDS) {
+          const st = Math.min(1, (t - (JITTER_RAMP_SECONDS + JITTER_COHERE_SECONDS - JITTER_SNAP_SECONDS)) / JITTER_SNAP_SECONDS);
+          ampPx *= THREE.MathUtils.lerp(1.0, 0.18, st);
+        }
+
+        ampPx = Math.max(0.15, ampPx);
+        const amp = ampPx * wpp;
+        const aLow = p.phase + now * (2.4 + p.speed * 1.8);
+        const aHigh = p.wobblePhase + now * (12.0 + p.speed * 6.2);
+        const highMix = excite;
+        const jx =
+          Math.cos(aLow + clusterPhase * 0.25) * amp * (1 - highMix * 0.35) +
+          Math.cos(aHigh + clusterPhase) * amp * 0.48 * highMix;
+        const jy =
+          Math.sin(aLow * 1.27 + clusterPhase * 0.33) * amp * (1 - highMix * 0.38) +
+          Math.sin(aHigh * 1.12 + clusterPhase * 0.77) * amp * 0.52 * highMix;
+        positions[k + 0] = base.x + jx;
+        positions[k + 1] = base.y + jy;
+        positions[k + 2] = base.z;
+        if (i >= BASE_PARTICLE_COUNT) {
+          pushExtraTrail(i - BASE_PARTICLE_COUNT, positions[k + 0], positions[k + 1], positions[k + 2]);
+        }
+      }
+      if (t > JITTER_RAMP_SECONDS + JITTER_COHERE_SECONDS) {
+        specialState = "burst";
+        specialStartedAt = now;
+      }
+    } else if (specialState === "burst") {
+      for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+        const k = i * 3;
+        const base = fullscreenTargets[i] ?? center;
+        const dir = burstDir[i] ?? new THREE.Vector3(1, 0, 0);
+        const speed = (burstSpeedPx[i] ?? BURST_SPEED_MIN_PX) * wpp;
+        const bt = t;
+        positions[k + 0] = base.x + dir.x * speed * bt;
+        positions[k + 1] = base.y + dir.y * speed * bt;
+        positions[k + 2] = base.z + dir.z * speed * bt * 0.2;
+        if (i >= BASE_PARTICLE_COUNT) {
+          pushExtraTrail(i - BASE_PARTICLE_COUNT, positions[k + 0], positions[k + 1], positions[k + 2]);
+        }
+      }
+    }
+
+    for (let i = 0; i < PARTICLE_COUNT; i += 1) {
+      const k = i * 3;
+      blendScratch.set(positions[k + 0], positions[k + 1], positions[k + 2]);
+      const distToCam = blendScratch.distanceTo(camera.position);
+      const tDepth = THREE.MathUtils.clamp((distToCam - SHADE_NEAR) / (SHADE_FAR - SHADE_NEAR), 0, 1);
+      const contrastT = Math.pow(tDepth, SHADE_GAMMA);
+      const shade = THREE.MathUtils.lerp(1.0, 0.08, contrastT);
+      colors[k + 0] = shade;
+      colors[k + 1] = shade;
+      colors[k + 2] = shade;
+    }
+
+    geometry.attributes.position.needsUpdate = true;
+    geometry.attributes.color.needsUpdate = true;
+    syncExtraTrails();
+
+    camera.position.x = Math.sin(specialCamYaw) * specialCamRadius;
+    camera.position.z = Math.cos(specialCamYaw) * specialCamRadius;
+    camera.position.y = specialCamY;
+    camera.lookAt(0, specialLookY, 0);
+
+    if (specialState === "burst") {
+      const fadeT = smoothstep01((t - BURST_FADE_DELAY) / BURST_FADE_DURATION);
+      if (fadeLayer) {
+        fadeLayer.style.opacity = `${fadeT}`;
+      }
+      if (fadeT >= 0.999) {
+        specialState = "done";
+        window.location.href = "test.html";
+        return;
+      }
+    }
+
+    renderer.render(scene, camera);
+    requestAnimationFrame(animate);
+    return;
+  }
 
   for (let i = 0; i < particles.length; i += 1) {
     const p = particles[i];
