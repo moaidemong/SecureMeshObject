@@ -101,6 +101,7 @@ const trailMaterial = new THREE.PointsMaterial({
 const trailPoints = new THREE.Points(trailGeometry, trailMaterial);
 scene.add(trailPoints);
 
+
 const raycaster = new THREE.Raycaster();
 const pointerNdc = new THREE.Vector2();
 const center = new THREE.Vector3(0, 0, 0);
@@ -250,6 +251,7 @@ function beginSpecialSequence(now) {
     burstDir[i] = new THREE.Vector3(scratch.x, scratch.y, scratch.z);
     burstSpeedPx[i] = BURST_SPEED_MIN_PX + Math.random() * (BURST_SPEED_MAX_PX - BURST_SPEED_MIN_PX);
   }
+
 }
 
 function fibonacciSphere(i, count) {
@@ -512,6 +514,7 @@ function syncExtraTrails() {
   trailGeometry.attributes.color.needsUpdate = true;
 }
 
+
 for (let i = 0; i < PARTICLE_COUNT; i += 1) {
   const restDir = i < BASE_PARTICLE_COUNT ? fibonacciSphere(i, BASE_PARTICLE_COUNT) : null;
   particles.push({
@@ -650,7 +653,28 @@ function getFourierPos(index, now) {
   // Fourier-magnitude-like surface tuned for steep center peak and lower horizon.
   const dc = Math.exp(-r2 * 14.0);
   const side = Math.exp(-r2 * 2.2) * (0.5 + 0.5 * Math.cos(10 * u) * Math.cos(10 * v));
-  const h = FOURIER_HEIGHT_GAIN * (0.88 * dc + 0.12 * side);
+  let h = FOURIER_HEIGHT_GAIN * (0.88 * dc + 0.12 * side);
+
+  // Apply pointer ripple/sticky to Fourier surface as height perturbation.
+  let offset = 0;
+  for (let i = 0; i < ripples.length; i += 1) {
+    const r = ripples[i];
+    const age = now - r.bornAt;
+    const waveFront = age * RIPPLE_SPEED;
+    const dist = planeScratch.distanceTo(r.origin);
+    const x = dist - waveFront;
+    const ring = Math.exp(-(x * x) / (2 * RIPPLE_SIGMA * RIPPLE_SIGMA));
+    const fade = 1 - age / RIPPLE_LIFETIME;
+    offset += ring * RIPPLE_AMPLITUDE * fade;
+  }
+
+  if (stickyStrength > 0) {
+    const dist = planeScratch.distanceTo(stickyPos);
+    const w = Math.exp(-(dist * dist) / (2 * STICKY_SIGMA * STICKY_SIGMA));
+    offset += w * STICKY_AMPLITUDE * stickyStrength;
+  }
+
+  h += offset;
 
   planeScratch.y += FOURIER_BASE_OFFSET + h;
   return planeScratch;
